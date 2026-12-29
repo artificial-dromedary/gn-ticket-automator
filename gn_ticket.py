@@ -1119,7 +1119,7 @@ def do_gn_ticket(driver, cn_session, zoom_id, airtable, buffer_before=10, buffer
     time.sleep(0.5)   # brief pause then let WebDriverWait handle the redirect
 
     try:
-        WebDriverWait(driver, 30).until(EC.url_contains("&table=sc_request"))
+        WebDriverWait(driver, 45).until(EC.url_contains("&table=sc_request"))
     except TimeoutException:
         # Submit was pressed, so this is the one failure that may have filed a ticket.
         raise Exception("Submitted, but ServiceNow did not confirm it. Check there for a "
