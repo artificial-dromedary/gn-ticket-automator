@@ -27,7 +27,7 @@ from emailer import (send_booking_summary_email, send_conflict_email, send_daily
                      zoom_notice)
 from models import (ConflictEmailLog, ConflictResolution, DailySummaryLog, ScanRequest,
                     ScanResult, SessionExclusion, TaskLock, TicketSubmission, User, utcnow)
-from ticket_submission_log import ticket_log
+from ticket_submission_log import AIRTABLE_PENDING, ticket_log
 from user_profiles import DEFAULT_SCAN_FREQUENCY_HOURS, user_manager
 import gn_ticket
 
@@ -53,6 +53,11 @@ LOCK_HEARTBEAT_SECONDS = 60
 
 SCAN_LOCK_TTL = LOCK_TTL
 BOOK_LOCK_TTL = LOCK_TTL
+
+# Render cancels a running scan when another is started, and the killed run cannot
+# release its locks. Waiting this long is enough for them to expire, so the run that
+# replaced it does the work instead of finding the locks taken and giving up.
+STALE_LOCK_WAIT_SECONDS = LOCK_TTL + 30
 
 # Only one browser-driving booking run at a time, across every user and every
 # service. Chrome is the memory ceiling on a small instance, so two at once is how
@@ -301,6 +306,22 @@ def booking_in_progress():
             )
         ).scalars().first()
         return row.acquired_at if row else None
+
+
+def run_in_progress():
+    """Whether any scan or booking is under way, for anyone.
+
+    Wider than booking_in_progress, which only covers the minutes Chrome is open: a
+    scan emails teachers and writes to Airtable before that, and interrupting it
+    there is no better.
+    """
+    with SessionLocal() as db:
+        return db.execute(
+            select(TaskLock.id).where(
+                TaskLock.name.like("gn:lock:%"),
+                TaskLock.expires_at > utcnow(),
+            )
+        ).first() is not None
 
 
 def busy_notice(seconds_left):
@@ -570,6 +591,22 @@ def _resolve_by_zoom(user_email, conflicts, airtable_client):
     return resolved, sent
 
 
+def _preview_zoom_notices(user_email, conflicts):
+    """The dry-run side of _resolve_by_zoom: say who would be emailed, touch nothing.
+
+    Returns the clashes that would still be left for a person.
+    """
+    remaining = []
+    for session in conflicts:
+        notice = zoom_notice([session])
+        if not notice:
+            remaining.append(session)
+            continue
+        logger.warning("DRY RUN for %s: would email %s about Zoom, then book %s (%s @ %s).",
+                       user_email, notice["to"], session.s_id, session.title, session.school)
+    return remaining
+
+
 def _record_scan(user_email, candidate_sessions, conflict_payload, clean_sessions):
     with SessionLocal() as db:
         user = db.execute(select(User).where(User.email == user_email.strip().lower())).scalar_one_or_none()
@@ -610,19 +647,59 @@ def _record_booking_outcome(user_email, successful, failed):
 
         summary["booked"] = len(successful)
         summary["failed"] = len(failed)
+        # What the daily summary reports: nobody is watching a scheduled run.
+        summary["failures"] = [
+            {key: entry.get(key) for key in ("session_id", "title", "school", "start_time", "error")}
+            for entry in failed
+        ]
         summary["booked_at"] = datetime.now(timezone.utc).isoformat()
         scan.summary = json.dumps(summary)
         db.commit()
 
 
+def settle_filed_tickets(airtable_client, user_email, sessions):
+    """Drop sessions whose ticket is already in ServiceNow, and tell Airtable again.
+
+    A ticket can be filed and the Airtable update after it fail, which leaves the
+    session looking unticketed. Only a session still at the time it was filed for
+    counts: one that has moved since needs a new ticket.
+    """
+    filed = ticket_log.awaiting_airtable(user_email)
+    if not filed:
+        return sessions
+
+    remaining = []
+    for session in sessions:
+        filed_start, ticket_id = filed.get(session.s_id, (None, None))
+        start = session.start_time
+        if start is not None and start.tzinfo is not None:
+            start = start.astimezone(timezone.utc).replace(tzinfo=None)
+        if filed_start is None or start != filed_start.replace(tzinfo=None):
+            remaining.append(session)
+            continue
+
+        logger.info("Session %s already has ticket %s; not filing it again.", session.s_id, ticket_id)
+        if DRY_RUN:
+            continue
+        try:
+            airtable_client.update_session_fields(
+                session.s_id,
+                gn_ticket.submitted_fields(getattr(session, "gn_ticket_id", ""), ticket_id))
+            ticket_log.mark_airtable_updated(user_email, session.s_id)
+        except Exception as exc:
+            logger.error("Airtable still not updated for %s (ticket %s): %s",
+                         session.s_id, ticket_id, exc)
+    return remaining
+
+
 def dispatch_scan(user_email):
     """Run a scan for this user, here, now."""
-    return scan_user(user_email)
+    return scan_user(user_email, wait_seconds=STALE_LOCK_WAIT_SECONDS)
 
 
 def dispatch_booking(user_email, session_ids, manual=False):
     """Run a booking for this user, here, now."""
-    return book_sessions(user_email, session_ids, manual)
+    return book_sessions(user_email, session_ids, manual, wait_seconds=STALE_LOCK_WAIT_SECONDS)
 
 
 def last_scan_at(user_email):
@@ -843,8 +920,13 @@ def run_scheduled_scan(force=False):
             logger.error("Scan failed for %s: %s", email, exc, exc_info=True)
 
 
-def scan_user(user_email):
-    with _user_lock(f"scan:{user_email}", SCAN_LOCK_TTL) as acquired:
+def scan_user(user_email, wait_seconds=0):
+    def waiting(seconds_left):
+        logger.info("Another scan for %s holds the lock; waiting up to %ds for it to finish or expire.",
+                    user_email, seconds_left)
+
+    with _user_lock(f"scan:{user_email}", SCAN_LOCK_TTL, wait_seconds=wait_seconds,
+                    on_wait=waiting) as acquired:
         if not acquired:
             logger.info("Scan for %s already running; skipping.", user_email)
             return
@@ -870,6 +952,7 @@ def _scan_user(user_email):
         window_past_days=window_past_days,
         window_future_days=window_future_days,
     )
+    candidate_sessions = settle_filed_tickets(airtable_client, user_email, candidate_sessions)
     candidate_sessions = annotate_conflicts(
         airtable_client, candidate_sessions, user_email, window_past_days, window_future_days
     )
@@ -882,8 +965,11 @@ def _scan_user(user_email):
 
     zoom_notices = []
     if conflicts and auto_send_conflict_emails_enabled():
-        _, zoom_notices = _resolve_by_zoom(user_email, conflicts, airtable_client)
-        conflicts = [s for s in conflicts if s.is_conflict]
+        if DRY_RUN:
+            conflicts = _preview_zoom_notices(user_email, conflicts)
+        else:
+            _, zoom_notices = _resolve_by_zoom(user_email, conflicts, airtable_client)
+            conflicts = [s for s in conflicts if s.is_conflict]
     clean = [s for s in candidate_sessions
              if not s.is_conflict and s.s_id not in excluded]
     conflicts_out = [conflict_payload(s) for s in conflicts]
@@ -922,8 +1008,8 @@ def _scan_user(user_email):
             logger.error("Could not send booking summary to %s: %s", user_email, exc)
 
 
-def book_sessions(user_email, session_ids, manual=False):
-    with _user_lock(f"book:{user_email}", BOOK_LOCK_TTL) as acquired:
+def book_sessions(user_email, session_ids, manual=False, wait_seconds=0):
+    with _user_lock(f"book:{user_email}", BOOK_LOCK_TTL, wait_seconds=wait_seconds) as acquired:
         if not acquired:
             logger.info("Booking for %s already running; skipping this batch.", user_email)
             return
@@ -988,6 +1074,7 @@ def _book_sessions(user_email, session_ids, manual=False):
         window_past_days=window_past_days,
         window_future_days=window_future_days,
     )
+    candidate_sessions = settle_filed_tickets(airtable_client, user_email, candidate_sessions)
     # Re-check: a conflict may have appeared between the scan and now.
     candidate_sessions = annotate_conflicts(
         airtable_client, candidate_sessions, user_email, window_past_days, window_future_days
@@ -1054,7 +1141,10 @@ def _book_sessions(user_email, session_ids, manual=False):
         # Someone is waiting on an email for this run; a silent crash looks
         # identical to a run that is still going.
         logger.error("Booking run failed for %s: %s", user_email, exc, exc_info=True)
-        report(failed=[{"title": f"{len(send_to_gn)} session(s)", "error": str(exc)}])
+        failed = [{"title": f"{len(send_to_gn)} session(s)",
+                   "error": gn_ticket.describe_error(exc)}]
+        _record_booking_outcome(user_email, [], failed)
+        report(failed=failed)
         raise
 
     if outcome is None:
@@ -1063,13 +1153,23 @@ def _book_sessions(user_email, session_ids, manual=False):
             "for the next run — nothing is lost, they stay unbooked in Airtable.",
             BUSY_MAX_WAIT_SECONDS // 60, user_email, len(send_to_gn),
         )
-        report(failed=[{"title": f"{len(send_to_gn)} session(s)",
-                        "error": "The browser was still busy after a long wait. Nothing "
-                                 "was booked; the next run picks these up."}])
+        failed = [{"title": f"{len(send_to_gn)} session(s)",
+                   "error": "The browser was still busy after a long wait. Nothing "
+                            "was booked; the next run picks these up."}]
+        _record_booking_outcome(user_email, [], failed)
+        report(failed=failed)
         return
 
     successful, failed = outcome
+    for entry in failed:
+        logger.warning("Not booked for %s: %s: %s", user_email, entry.get("title"), entry.get("error"))
     report(successful=successful, failed=failed)
+
+    # One session failing is reported and retried. The run itself breaking (a changed
+    # password, a changed login page) fails the job too, so Render shows it as failed.
+    stopped = next((entry for entry in failed if entry.get("critical")), None)
+    if stopped:
+        raise RuntimeError(f"Booking run stopped: {stopped.get('error')}")
 
 
 def _local_now():
@@ -1109,6 +1209,8 @@ def sessions_booked_on(user_email, local_date):
         "teacher": row.teacher,
         "ticket_id": row.ticket_id,
         "start_time": row.start_time.isoformat() if row.start_time else None,
+        "warning": ("Airtable does not show this ticket yet. The next run will update it."
+                    if row.status == AIRTABLE_PENDING else None),
     } for row in rows]
 
 
@@ -1130,6 +1232,26 @@ def outstanding_conflicts(user_email):
         return json.loads(scan.conflicts_json)
     except (TypeError, json.JSONDecodeError):
         return []
+
+
+def outstanding_failures(user_email, now=None):
+    """What the most recent scan tried to book and could not, and still could."""
+    now = now or datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        summary = db.execute(
+            select(ScanResult.summary)
+            .join(User, User.id == ScanResult.user_id)
+            .where(User.email == user_email.strip().lower())
+            .order_by(ScanResult.scanned_at.desc())
+        ).scalars().first()
+    try:
+        failures = json.loads(summary).get("failures", []) if summary else []
+    except (TypeError, json.JSONDecodeError):
+        return []
+    # Once a session has started there is nothing left to book.
+    return [entry for entry in failures
+            if not entry.get("start_time")
+            or datetime.fromisoformat(entry["start_time"]) > now]
 
 
 def _summary_already_sent(user_email, summary_date):
@@ -1176,6 +1298,7 @@ def send_daily_summaries(force=False):
                 outstanding_conflicts(email),
                 summary_date,
                 excluded_sessions=outstanding_exclusions(email),
+                failed_sessions=outstanding_failures(email),
             )
             _record_summary_sent(email, summary_date)
             sent += 1

@@ -92,21 +92,33 @@ def main(argv=None):
             _send_daily_summaries(log)
             return 0
 
-    failures = 0
-    for email in emails:
+    failed = set()
+
+    def scan(email):
         try:
             log.info("Scanning %s", email)
             tasks.dispatch_scan(email)
         except Exception:
-            failures += 1
+            failed.add(email)
             log.exception("Scan failed for %s", email)
 
-    log.info("Run complete: %d user(s), %d failure(s).", len(emails), failures)
+    for email in emails:
+        scan(email)
+
+    # Someone who pressed "Book now" while this was running was told this run would
+    # pick it up. One pass, and not for anyone who just failed: their request stands
+    # until a scan succeeds, so retrying here could go round forever.
+    if not args.users:
+        for email in user_manager.list_auto_enabled_users():
+            if email not in failed and tasks.has_pending_request(email):
+                scan(email)
+
+    log.info("Run complete: %d user(s), %d failure(s).", len(emails), len(failed))
 
     # After scanning, so today's bookings are in the summary.
     _send_daily_summaries(log)
 
-    return 1 if failures else 0
+    return 1 if failed else 0
 
 
 def _send_daily_summaries(log):

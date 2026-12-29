@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select, delete
+from sqlalchemy import delete, select, update
 
 from db import SessionLocal
 from models import TicketSubmission, User
@@ -10,6 +10,11 @@ from models import TicketSubmission, User
 # keep the same window: they used to differ (30 vs 365 days), and every dashboard
 # load quietly pruned rows the scheduled run was written to expect.
 DEFAULT_RETENTION_DAYS = int(os.getenv("GN_TICKET_HISTORY_DAYS", "365"))
+
+
+# A ticket that is in ServiceNow while its session in Airtable still says otherwise.
+# Left alone the session looks unticketed, and the next run would file it again.
+AIRTABLE_PENDING = "airtable_pending"
 
 
 class TicketSubmissionLog:
@@ -83,9 +88,34 @@ class TicketSubmissionLog:
                     ticket_id=successful.get("ticket_id", "Unknown"),
                     start_time=start_time,
                     length=successful.get("length", 0) or 0,
-                    status="success",
+                    status=AIRTABLE_PENDING if successful.get("airtable_pending") else "success",
                 )
                 db.add(row)
+            db.commit()
+
+    def awaiting_airtable(self, user_email):
+        """Filed tickets Airtable has not been told about, as {session_id: (start, ticket_id)}."""
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(TicketSubmission.session_id, TicketSubmission.start_time,
+                       TicketSubmission.ticket_id)
+                .join(User, User.id == TicketSubmission.user_id)
+                .where(User.email == user_email.strip().lower(),
+                       TicketSubmission.status == AIRTABLE_PENDING)
+                .order_by(TicketSubmission.submitted_at)  # so the latest one wins below
+            ).all()
+        return {session_id: (start, ticket_id) for session_id, start, ticket_id in rows}
+
+    def mark_airtable_updated(self, user_email, session_id):
+        with SessionLocal() as db:
+            user = db.execute(select(User).where(User.email == user_email.strip().lower())).scalar_one_or_none()
+            if not user:
+                return
+            db.execute(update(TicketSubmission)
+                       .where(TicketSubmission.user_id == user.id,
+                              TicketSubmission.session_id == session_id,
+                              TicketSubmission.status == AIRTABLE_PENDING)
+                       .values(status="success"))
             db.commit()
 
 

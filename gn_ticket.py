@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 import concurrent.futures
 import os
+import re
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import json
@@ -13,7 +15,8 @@ import logging
 import requests
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service as ChromeService
-from selenium.common.exceptions import StaleElementReferenceException, ElementClickInterceptedException
+from selenium.common.exceptions import (ElementClickInterceptedException, StaleElementReferenceException,
+                                        TimeoutException)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
@@ -85,6 +88,29 @@ def generate_totp_token(secret):
     except Exception as e:
         print(f"Error generating TOTP token: {e}")
         raise
+
+
+def describe_error(error):
+    """One line a person can read. Selenium's own text is "Message:" (often with
+    nothing after it) followed by a page of stack trace."""
+    for line in str(error).splitlines():
+        line = line.strip()
+        if line.lower().startswith("message:"):
+            line = line[len("message:"):].strip()
+        if line.lower().startswith("stacktrace"):
+            break
+        if line:
+            return line
+    return type(error).__name__
+
+
+def submitted_fields(existing_ticket_id, ticket_id):
+    """What marks a session as ticketed in Airtable: the flag that keeps it out of the
+    next scan, and the marker the candidate query filters on."""
+    fields = {"GN Ticket Requested": True}
+    if ticket_id and ticket_id != "Unknown":
+        fields["GN Ticket ID"] = f"{existing_ticket_id or ''} #gn-submitted {ticket_id}".strip()
+    return fields
 
 
 def _env_flag(name, default):
@@ -208,6 +234,9 @@ def gn_ticket_handler(book_sessions, username, pw, zoom_account, progress_sessio
 
     total_sessions = len(book_sessions)
     current_session = 0
+    # Out here so that tickets already filed are still reported if the run then dies.
+    successful_sessions = []
+    failed_sessions = []
 
     browser_mode_msg = "headless mode" if headless_mode else "visible browser mode"
     set_progress(progress_session_id, f"Setting up Chrome browser in {browser_mode_msg}...", 1, 8)
@@ -345,10 +374,6 @@ def gn_ticket_handler(book_sessions, username, pw, zoom_account, progress_sessio
         set_progress(progress_session_id,
                      f"Site matching: {len(precomputed)}/{len(book_sessions)} matched. Starting booking...", 7, 8)
 
-        # Track results with more detail
-        successful_sessions = []
-        failed_sessions = []
-
         # Process each session
         for cn_session in book_sessions:
             current_session += 1
@@ -400,13 +425,16 @@ def gn_ticket_handler(book_sessions, username, pw, zoom_account, progress_sessio
                 }
                 if ticket_result.get('warning'):
                     entry['warning'] = ticket_result['warning']
+                    entry['airtable_pending'] = True
                 successful_sessions.append(entry)
 
             except Exception as e:
-                error_msg = f"❌ Error processing {cn_session.title}: {str(e)}"
                 failed_sessions.append({
+                    'session_id': cn_session.s_id,
                     'title': cn_session.title,
-                    'error': str(e)
+                    'school': cn_session.school,
+                    'start_time': cn_session.start_time.isoformat() if cn_session.start_time else None,
+                    'error': describe_error(e),
                 })
                 set_progress(progress_session_id, str(e), 8, 8, "session-failed",
                              session_ref=cn_session.s_id)
@@ -429,10 +457,16 @@ def gn_ticket_handler(book_sessions, username, pw, zoom_account, progress_sessio
     except Exception as e:
         error_msg = f"Critical error during processing: {str(e)}"
         set_progress(progress_session_id, error_msg, 8, 8, "error")
-        # Return error information
+        logging.error("Booking run stopped: %s", describe_error(e), exc_info=True)
+        # 'critical' tells the caller the run itself broke, rather than one session.
+        failed_sessions.append({
+            'title': f"The booking run stopped ({total_sessions} session(s) to book)",
+            'error': describe_error(e),
+            'critical': True,
+        })
         return {
-            'successful_sessions': [],
-            'failed_sessions': [{'title': 'Critical Error', 'error': str(e)}],
+            'successful_sessions': successful_sessions,
+            'failed_sessions': failed_sessions,
             'warning_sessions': []
         }
     finally:
@@ -540,6 +574,7 @@ def get_all_dropdown_options_from_html(driver, element_id_to_click, results_css_
 # becomes an outage. Confirm the current ID against OpenAI's model list before changing.
 CHATGPT_MODEL = os.getenv("CHATGPT_MODEL", "gpt-5-mini")
 CHATGPT_TIMEOUT = int(os.getenv("CHATGPT_TIMEOUT", "30"))
+REASONING_TOKEN_ALLOWANCE = 2000
 
 
 def _chat_completion_payload(model, prompt, max_output_tokens=100):
@@ -555,7 +590,9 @@ def _chat_completion_payload(model, prompt, max_output_tokens=100):
     }
 
     if model.startswith("gpt-5") or model.startswith("o1") or model.startswith("o3"):
-        payload["max_completion_tokens"] = max_output_tokens
+        # These models think before they answer and the thinking counts against this
+        # limit, so the answer's own length is not enough: at 100 it can come back empty.
+        payload["max_completion_tokens"] = max_output_tokens + REASONING_TOKEN_ALLOWANCE
     else:
         payload["max_tokens"] = max_output_tokens
         # Near-deterministic: this is a lookup, not a creative task.
@@ -592,7 +629,10 @@ Please select the EXACT text of the most appropriate site option from the list a
 3. Geographic proximity
 4. Common abbreviations or variations
 
-Respond with ONLY the exact text of your chosen option, nothing else."""
+Several schools can share a community. If no option is this school, respond with NONE
+rather than picking another school in the same community.
+
+Respond with ONLY the exact text of your chosen option, or NONE, and nothing else."""
 
     try:
         response = requests.post(
@@ -741,66 +781,69 @@ def get_site_name(community, building):
     return f"{community} {building_first}".strip()
 
 
+# Words that say what kind of place a site is, not which one. Sharing only these
+# with a school ("School", "1st Floor") is no evidence that the two are the same.
+_GENERIC_SITE_WORDS = frozenset({
+    "school", "ecole", "ilihakvik", "ilinniarvik", "illiniarvik", "ilisavik",
+    "building", "education", "centre", "center", "desktop", "mobile", "unit", "floor",
+    "1st", "2nd", "3rd", "the", "of", "and", "de", "des", "la", "le",
+})
+# Weaker than a name, but enough where the site has no name of its own: Igloolik's
+# schools are listed as just "Igloolik Elementary School" and so on.
+_LEVEL_WORDS = frozenset({"elementary", "middle", "high", "secondary"})
+
+
+def _site_words(text):
+    """Lower-case words with accents and punctuation removed: "Trois-Soleils" is
+    listed by ServiceNow as "Trois Soleil", and has to compare as the same words."""
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    return re.findall(r"[a-z0-9]+", plain.lower())
+
+
+def _similar(word, others):
+    return any(word == other or difflib.SequenceMatcher(None, word, other).ratio() >= 0.8
+               for other in others)
+
+
 def basic_site_match(community, school, building, all_site_options=AVAILABLE_SITES):
-    """Quickly match site using simple heuristics before invoking ChatGPT."""
-    candidates = []
-    building_first = get_first_word(building)
-    school_first = get_first_word(school)
+    """The ServiceNow site for a school, or None when no site is clearly the one.
 
-    candidates.append(f"{community} {building_first}".strip())
-    candidates.append(f"{community} {school_first}".strip())
-    candidates.extend([community, building_first, school_first])
+    A site has to share the school's own name, not just its community: a ticket for
+    the wrong school is accepted by ServiceNow without complaint, while None goes on
+    to the model and, failing that, is reported as a session that was not booked.
+    """
+    community_words = _site_words(community)
+    school_words = set(_site_words(school)) | set(_site_words(building))
+    school_names = {w for w in school_words
+                    if w not in _GENERIC_SITE_WORDS and w not in _LEVEL_WORDS
+                    and not _similar(w, community_words)}
+    school_levels = school_words & _LEVEL_WORDS
 
-    # remove duplicates and empties while preserving order
-    seen = set()
-    cleaned = []
-    for c in candidates:
-        if c and c not in seen:
-            cleaned.append(c)
-            seen.add(c)
+    def in_community(site):
+        return bool(community_words) and _site_words(site)[:len(community_words)] == community_words
 
-    lower_map = {s.lower(): s for s in all_site_options}
+    local = [site for site in all_site_options if in_community(site)]
 
-    def tokenize(text):
-        return [w.strip('.,;:!?-') for w in text.lower().split() if w.strip('.,;:!?-')]
+    best, best_score = None, (0, 0)
+    for site in local or all_site_options:
+        words = set(_site_words(site)) - set(community_words)
+        site_names = words - _GENERIC_SITE_WORDS - _LEVEL_WORDS
+        shared_names = sum(_similar(name, site_names) for name in school_names)
+        shared_levels = len(words & school_levels)
 
-    community_tokens = set(tokenize(community))
-    ref_tokens = set(tokenize(school)) | set(tokenize(building))
-    # remove tokens similar to the community to focus on school/building descriptors
-    filtered_tokens = set()
-    for t in ref_tokens:
-        if not any(difflib.SequenceMatcher(None, t, c).ratio() >= 0.8 for c in community_tokens):
-            filtered_tokens.add(t)
+        if local:
+            matches = shared_names > 0 if site_names else shared_levels > 0
+        else:
+            # The community is spelled some other way in ServiceNow ("Cape Dorset" is
+            # listed as Kinngait), so nothing but the school's name ties the two
+            # together, and all of it has to be there.
+            matches = bool(school_names) and shared_names == len(school_names)
 
-    def score_site(site):
-        site_tokens = set(tokenize(site))
-        return len(site_tokens & filtered_tokens)
+        score = (shared_names, shared_levels)
+        if matches and score > best_score:
+            best, best_score = site, score
 
-    # Exact match
-    for cand in cleaned:
-        if cand.lower() in lower_map:
-            return lower_map[cand.lower()]
-
-    # Substring match with backward scoring
-    for cand in cleaned:
-        matches = [site for site in all_site_options if cand.lower() in site.lower()]
-        if matches:
-            if len(matches) == 1:
-                return matches[0]
-            # choose the match with highest overlap with school/building tokens
-            best = max(matches, key=score_site)
-            if score_site(best) > 0:
-                return best
-            return matches[0]
-
-    # Fuzzy match
-    site_lowers = list(lower_map.keys())
-    for cand in cleaned:
-        matches = difflib.get_close_matches(cand.lower(), site_lowers, n=1, cutoff=0.85)
-        if matches:
-            return lower_map[matches[0]]
-
-    return None
+    return best
 
 
 def smart_site_selection(driver, cn_session, wait_time=1.5, progress_session_id=None, chatgpt_api_key=None,
@@ -1075,7 +1118,12 @@ def do_gn_ticket(driver, cn_session, zoom_id, airtable, buffer_before=10, buffer
     submit_btn.click()
     time.sleep(0.5)   # brief pause then let WebDriverWait handle the redirect
 
-    WebDriverWait(driver, 30).until(EC.url_contains("&table=sc_request"))
+    try:
+        WebDriverWait(driver, 45).until(EC.url_contains("&table=sc_request"))
+    except TimeoutException:
+        # Submit was pressed, so this is the one failure that may have filed a ticket.
+        raise Exception("Submitted, but ServiceNow did not confirm it. Check there for a "
+                        "ticket before the next run tries again.")
 
     # From here the ticket exists in ServiceNow. Everything below is bookkeeping.
     ticket_id = "Unknown"
@@ -1087,11 +1135,7 @@ def do_gn_ticket(driver, cn_session, zoom_id, airtable, buffer_before=10, buffer
     except Exception as e:
         logging.warning("Could not read the request number for %s: %s", cn_session.title, e)
 
-    # One write, both fields: the flag that keeps the session out of the next
-    # scan, and the marker the candidate query filters on.
-    fields = {"GN Ticket Requested": True}
-    if ticket_id != "Unknown":
-        fields["GN Ticket ID"] = f"{cn_session.gn_ticket_id or ''} #gn-submitted {ticket_id}".strip()
+    fields = submitted_fields(cn_session.gn_ticket_id, ticket_id)
     result = {"status": "success", "ticket_id": ticket_id}
     try:
         airtable.update_session_fields(cn_session.s_id, fields)
@@ -1099,8 +1143,7 @@ def do_gn_ticket(driver, cn_session, zoom_id, airtable, buffer_before=10, buffer
         logging.error("Ticket %s was filed for %s but Airtable was not updated: %s",
                       ticket_id, cn_session.title, e)
         result["warning"] = (f"Ticket {ticket_id} was filed, but Airtable could not be updated. "
-                             f"Tick 'GN Ticket Requested' on the session by hand, or the next "
-                             f"run will file it again.")
+                             f"The next run will try Airtable again and will not file a second ticket.")
 
     set_progress(progress_session_id, ticket_id, None, None,
                  status="session-complete", session_ref=s_ref)
