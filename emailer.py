@@ -477,7 +477,8 @@ def send_booking_summary_email(to_email, successful_sessions, failed_sessions,
 
 
 def send_daily_summary_email(to_email, booked_sessions, conflict_sessions, summary_date,
-                             excluded_sessions=None, subject_prefix="GN Ticket Auto-Booking"):
+                             excluded_sessions=None, failed_sessions=None,
+                             subject_prefix="GN Ticket Auto-Booking"):
     """The end-of-day picture: what was filed today, then what still needs a person.
 
     Sent once a day rather than after every run, so a short booking interval does
@@ -486,6 +487,7 @@ def send_daily_summary_email(to_email, booked_sessions, conflict_sessions, summa
     booked_sessions = booked_sessions or []
     conflict_sessions = conflict_sessions or []
     excluded_sessions = excluded_sessions or []
+    failed_sessions = failed_sessions or []
 
     lines = [f"GN ticket summary for {summary_date}.",
              f"All times below are {display_timezone_label()} time.", ""]
@@ -496,11 +498,30 @@ def send_daily_summary_email(to_email, booked_sessions, conflict_sessions, summa
         for session in booked_sessions:
             lines.append(f"- {session.get('title', 'Unknown Session')} | {session.get('school', 'Unknown School')} | {friendly_datetime(session.get('start_time'))}")
             lines.append(f"  Ticket: {session.get('ticket_id', 'Unknown')}")
+            if session.get('warning'):
+                lines.append(f"  Note: {session['warning']}")
         lines.append("")
     else:
         lines.append("BOOKED TODAY")
         lines.append("")
         lines.append("- Nothing was booked today.")
+        lines.append("")
+
+    if failed_sessions:
+        lines.append(f"COULD NOT BE BOOKED ({len(failed_sessions)})")
+        lines.append("")
+        for session in failed_sessions:
+            # A run that stopped before reaching any session has no school or time.
+            details = [session.get('title') or 'Unknown Session']
+            if session.get('school'):
+                details.append(session['school'])
+            if session.get('start_time'):
+                details.append(friendly_datetime(session['start_time']))
+            lines.append(f"- {' | '.join(details)}")
+            lines.append(f"  Error: {session.get('error') or 'Unknown error'}")
+        lines.append("")
+        lines.append("The next scheduled run will try these again. If the same error keeps "
+                     "coming back, it needs fixing or the session needs booking by hand.")
         lines.append("")
 
     if conflict_sessions:
@@ -516,7 +537,8 @@ def send_daily_summary_email(to_email, booked_sessions, conflict_sessions, summa
     else:
         lines.append("CONFLICTS NEEDING YOU")
         lines.append("")
-        lines.append("- None. Everything upcoming is either booked or has no conflict.")
+        lines.append("- None." if failed_sessions
+                     else "- None. Everything upcoming is either booked or has no conflict.")
 
     if excluded_sessions:
         lines.append("")
@@ -529,4 +551,6 @@ def send_daily_summary_email(to_email, booked_sessions, conflict_sessions, summa
                      "them. Put one back with 'Process anyway' if that has changed.")
 
     subject = f"{subject_prefix}: Daily summary for {summary_date}"
+    if failed_sessions:
+        subject += " - some sessions could not be booked"
     _send(to_email, subject, "\n".join(lines))

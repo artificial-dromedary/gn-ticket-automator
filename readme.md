@@ -45,7 +45,8 @@ export DATABASE_URL=sqlite:///gn_ticket.db   # the default; Postgres in producti
 python main.py                       # http://127.0.0.1:5001
 ```
 
-The scan, without a browser and without submitting anything:
+The scan, without a browser. A dry run submits nothing, emails no teacher and
+writes nothing to Airtable; it logs what it would have done:
 
 ```sh
 python run_scan.py --dry-run --force          # everyone opted in, ignore intervals
@@ -83,6 +84,12 @@ For each opted-in user whose slot has come round (`tasks.user_is_due`):
    silently, when the teacher whose class would move to Zoom has completed five
    or more sessions since August 1 (`GN_EXPERIENCED_TEACHER_SESSIONS`).
 3. Record the scan, email any conflicts not already reported, and book the rest.
+
+A session that could not be booked is listed in the end-of-day summary with its
+error, and tried again on the next run. If the run itself stops (ServiceNow will not
+let it log in, say), the cron job exits 1 as well. A ticket that was filed when
+Airtable could not be updated is remembered (`ticket_submissions.status`), so later
+runs retry Airtable rather than file it again.
 
 Booking (`tasks.submit_to_gn`) takes the single browser slot, a database-backed
 lock shared by every process, logs in to ServiceNow with the user's password and

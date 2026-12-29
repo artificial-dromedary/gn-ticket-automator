@@ -98,7 +98,8 @@ def test_gpt5_family_payload_omits_temperature(monkeypatch):
     gn_ticket.ask_chatgpt_for_best_match(OPTIONS, "Iqaluit", "Nakasuk School", api_key="sk-test")
 
     assert sent["json"]["model"] == "gpt-5-mini"
-    assert sent["json"]["max_completion_tokens"] == 100
+    # Reasoning counts against the limit, so it has to be far more than the answer needs.
+    assert sent["json"]["max_completion_tokens"] >= 1000
     assert "max_tokens" not in sent["json"]
     assert "temperature" not in sent["json"]
 

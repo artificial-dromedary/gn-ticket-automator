@@ -493,6 +493,7 @@ def do_gn_ticket():
         window_past_days=prefs.get('window_past_days', 14),
         window_future_days=prefs.get('window_future_days', 90),
     )
+    candidate_sessions = tasks.settle_filed_tickets(airtable_client, user['email'], candidate_sessions)
     send_to_gn = [s for s in candidate_sessions if s.s_id in effective_ids]
 
     progress_session_id = f"gn_booking_{int(time.time())}_{secrets.token_hex(4)}"
@@ -863,9 +864,9 @@ def run_auto_scan_now():
 
     # Hosted: the scan job has the memory for Chrome, this process does not.
     # Triggering cancels any run already going, which could kill a booking partway
-    # through and lose its local record, so defer to one already in progress.
-    busy_since = booking_in_progress()
-    if busy_since:
+    # through and lose its local record, so defer to one already in progress. It
+    # looks for new requests before it finishes.
+    if tasks.run_in_progress():
         session['scan_notice'] = ("A booking run is already in progress — your request is "
                                   "queued and will be picked up by it or the next check.")
         return redirect(url_for('gn_ticket_page'))
